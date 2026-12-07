@@ -1,0 +1,2 @@
+pillow>=10
+comtypes>=1.4; sys_platform == "win32"
