@@ -1,0 +1,132 @@
+# Compila o executavel e o instalador no Windows, sempre com o FFmpeg mais recente.
+# Builds the executable and the installer on Windows, always with the latest FFmpeg.
+#
+#  - push na main ........ compila e guarda o instalador como "artifact" (teste)
+#  - tag v* ou execucao manual com "publicar" ... cria a Release e atualiza a pasta distribuicao/
+name: Build Windows (exe + instalador)
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "src/**"
+      - "installer/**"
+      - "assets/**"
+      - "VERSION"
+      - "requirements*.txt"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+    inputs:
+      publicar:
+        description: "Publicar Release e atualizar distribuicao/ (publish release + update distribuicao/)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Versao / Version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Dependencias Python / Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: FFmpeg mais recente / latest FFmpeg (BtbN/FFmpeg-Builds)
+        shell: pwsh
+        run: ./installer/fetch_ffmpeg.ps1 -Dest build/ffmpeg
+
+      - name: Conferir recursos do FFmpeg / check FFmpeg features
+        shell: pwsh
+        run: |
+          $ff = "build/ffmpeg/bin/ffmpeg.exe"
+          $enc = & $ff -hide_banner -encoders
+          $dec = & $ff -hide_banner -decoders
+          $dmx = & $ff -hide_banner -demuxers
+          $full = & $ff -hide_banner -h full
+          foreach ($x in @(@($enc,'h264_qsv'), @($enc,'libmp3lame'), @($enc,'libx264'), @($dec,'mjpeg_qsv'),
+                           @($dmx,'dshow'), @($full,'-isync'))) {
+            if (-not ($x[0] -match [regex]::Escape($x[1]))) { throw "FFmpeg sem / without: $($x[1])" }
+            Write-Host "ok: $($x[1])"
+          }
+
+      - name: Executavel / Executable (PyInstaller)
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          python -m PyInstaller --noconfirm --clean --windowed `
+            --name GravadorMulticamera `
+            --icon "$root\assets\icon.ico" `
+            --add-data "$root\assets\icon.ico;assets" `
+            --distpath build\dist --workpath build\work --specpath build `
+            src\gravador_multicamera.py
+          if (-not (Test-Path build\dist\GravadorMulticamera\GravadorMulticamera.exe)) { throw "exe nao gerado" }
+
+      - name: Instalador / Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          & $iscc "/DAppVersion=${{ steps.ver.outputs.version }}" installer\gravador-multicamera.iss
+          Get-ChildItem out
+
+      - name: Guardar instalador / Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GravadorMulticamera-Setup-${{ steps.ver.outputs.version }}
+          path: out/*.exe
+
+      - name: Publicar Release / Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publicar)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Gravador Multicâmera ${{ steps.ver.outputs.version }}
+          files: out/*.exe
+          make_latest: true
+          body_path: build/ffmpeg/FFMPEG_BUILD.txt
+
+      - name: Atualizar pasta distribuicao/ / Update distribuicao/ folder
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publicar)
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem out\*.exe | Select-Object -First 1
+          if ($exe.Length -gt 95MB) {
+            Write-Warning "Instalador maior que 95 MB; fica so na Release (limite do Git: 100 MB)."
+            exit 0
+          }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin main
+          git switch -C main origin/main
+          Get-ChildItem distribuicao\*.exe -ErrorAction SilentlyContinue | Remove-Item -Force
+          Copy-Item $exe.FullName distribuicao\
+          Copy-Item build\ffmpeg\FFMPEG_BUILD.txt distribuicao\FFMPEG_BUILD.txt -Force
+          git add distribuicao
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "distribuicao: instalador ${{ steps.ver.outputs.version }} [skip ci]"
+            git push origin main
+          }
