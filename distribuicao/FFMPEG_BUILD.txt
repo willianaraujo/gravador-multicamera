@@ -1,0 +1,4 @@
+Build: ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip
+Origem / Source: https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest
+Codigo-fonte do FFmpeg / FFmpeg source code: https://github.com/FFmpeg/FFmpeg
+Licenca / License: GPL v3 (veja LICENSE.txt)
