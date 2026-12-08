@@ -45,7 +45,7 @@ except Exception:  # pragma: no cover
     HAVE_PIL = False
 
 APP_NAME = "Gravador Multicâmera"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 MAX_CAMS = 4
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
@@ -67,6 +67,38 @@ def config_dir() -> Path:
 
 
 _LOG_LOCK = threading.Lock()
+
+
+def force_kill(proc):
+    """Encerra o FFmpeg (e filhos) sem travar a janela: roda em segundo plano."""
+    def _k():
+        try:
+            if IS_WIN:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=NO_WINDOW, timeout=15)
+            proc.kill()
+        except Exception:
+            pass
+    threading.Thread(target=_k, daemon=True).start()
+
+
+def run_with_timeout(fn, timeout):
+    """Roda fn() numa thread; devolve (terminou, resultado_ou_erro). Se o disco travar, a janela não trava."""
+    box = {}
+
+    def _r():
+        try:
+            box["ok"] = fn()
+        except Exception as e:  # noqa
+            box["err"] = e
+    t = threading.Thread(target=_r, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        return False, None
+    if "err" in box:
+        raise box["err"]
+    return True, box.get("ok")
 
 
 def file_log(msg: str):
@@ -455,8 +487,10 @@ def build_record_cmd(ffmpeg, cams, audio_alt, session_dir, caps, preview_dir=Non
     cmd = [ffmpeg, "-hide_banner", "-y", "-loglevel", "warning", "-stats"]
     ref = len(cams) if audio_alt else len(cams) - 1  # ultima entrada aberta
     use_sync = caps.get("isync") and len(cams) + (1 if audio_alt else 0) > 1
+    def cenc(c):  # camera que a placa nao decodifica bem: processador decodifica, placa comprime
+        return "qsv" if (enc == "qsv_gpu" and c.get("cpu_decode")) else enc
     for i, c in enumerate(cams):
-        a = video_input_args(c, caps, c["fps"], c["md"], enc=enc)
+        a = video_input_args(c, caps, c["fps"], c["md"], enc=cenc(c))
         if use_sync and i != ref:
             a = a[:-2] + ["-isync", str(ref)] + a[-2:]
         cmd += a
@@ -470,7 +504,7 @@ def build_record_cmd(ffmpeg, cams, audio_alt, session_dir, caps, preview_dir=Non
         cmd += ["-map", f"{i}:v:0"]
         if audio_in_video:
             cmd += ["-map", f"{a_idx}:a:0"]
-        cmd += video_codec_args(c["md"], enc, c["fps"])
+        cmd += video_codec_args(c["md"], cenc(c), c["fps"])
         if audio_in_video:
             cmd += ["-c:a", "aac", "-b:a", "192k"]
         cmd += sync_out
@@ -490,7 +524,7 @@ def build_record_cmd(ffmpeg, cams, audio_alt, session_dir, caps, preview_dir=Non
     if preview_dir:
         for i, c in enumerate(cams):
             md = c["md"]
-            if enc == "qsv_gpu" and md["codec"] == "mjpeg" and not FAKE:
+            if cenc(c) == "qsv_gpu" and md["codec"] == "mjpeg" and not FAKE:
                 # quadros estao na memoria da placa: pega so 2 por segundo e baixa para a memoria
                 # principal (sem criar superficies novas na GPU, que alguns drivers recusam)
                 vf = (f"fps=2,hwdownload,format=pix_fmts=nv12|yuyv422|p010le,"
@@ -1544,7 +1578,8 @@ class App:
                 messagebox.showwarning(APP_NAME, "Valor inválido em \"Dividir arquivos\".")
                 return
             cams.append({"slot": s, "label": lbl, "alt": s.alt, "md": md, "fps": fps, "split_secs": split,
-                         "name": self.dev_for_alt(s.alt)["name"]})
+                         "name": self.dev_for_alt(s.alt)["name"],
+                         "cpu_decode": bool(self.cfg.get("cpu_decode", {}).get(s.alt))})
         if not cams:
             messagebox.showwarning(APP_NAME, "Nenhuma câmera marcada como \"Usar\".")
             return
@@ -1563,10 +1598,40 @@ class App:
                 return
         stamp = datetime.datetime.now().strftime("%Y-%m-%d %Hh%Mm%Ss")
         session = outdir / stamp
-        try:
+        # Teste do disco antes de abrir as câmeras: cria a pasta e grava 8 MB de verdade.
+        # Tudo numa thread com prazo: se o disco externo estiver travado, a janela não congela.
+        def _probe():
             session.mkdir(parents=True, exist_ok=False)
+            t0 = time.time()
+            tf = session / ".teste-disco.tmp"
+            with open(tf, "wb") as fh:
+                blk = os.urandom(1024 * 1024)
+                for _ in range(8):
+                    fh.write(blk)
+                fh.flush()
+                os.fsync(fh.fileno())
+            dt = time.time() - t0
+            tf.unlink()
+            return dt
+        try:
+            done, dt = run_with_timeout(_probe, 10)
         except Exception as e:
-            messagebox.showerror(APP_NAME, f"Não foi possível criar a pasta da sessão:\n{session}\n\n{e}")
+            messagebox.showerror(APP_NAME, f"Não foi possível gravar no disco de destino:\n{session}\n\n{e}\n\n"
+                                           "Confira se o HD externo está conectado e com espaço livre.")
+            return
+        if not done:
+            file_log(f"disco nao respondeu em 10 s ao testar {session}")
+            messagebox.showerror(APP_NAME, "O disco de destino não respondeu em 10 segundos.\n\n"
+                                           f"{outdir}\n\nO HD externo pode estar desligando sozinho (economia de "
+                                           "energia), com mau contato no cabo/porta USB ou com defeito. A gravação "
+                                           "não foi iniciada para não travar o computador.")
+            return
+        need = sum(self.bitrate_for(c["slot"]) for c in cams) / 8  # MB/s
+        speed = 8 / max(dt, 1e-3)
+        file_log(f"teste de disco: 8 MB em {dt:.2f} s ({speed:.0f} MB/s); gravação precisa de ~{need:.1f} MB/s")
+        if speed < need * 1.5 and not messagebox.askyesno(
+                APP_NAME, f"O disco de destino está lento agora: gravou {speed:.0f} MB/s no teste, e esta gravação "
+                          f"precisa de cerca de {need:.0f} MB/s.\n\nGravar mesmo assim?"):
             return
 
         for c in cams:
@@ -1580,7 +1645,11 @@ class App:
                 "cameras": [{"nome_arquivo": c["label"], "modelo": c["name"], "id": short_id(c["alt"]),
                              "resolucao": f"{c['md']['w']}x{c['md']['h']}", "fps": c["fps"],
                              "formato": c["md"]["codec"], "dividir_a_cada_s": c["split_secs"]} for c in cams]}
-        (session / "sessao.json").write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            run_with_timeout(lambda: (session / "sessao.json").write_text(
+                json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8"), 5)
+        except Exception:
+            pass
 
         self.rec_preview_dir = None
         if self.v_prevrec.get():
@@ -1640,6 +1709,17 @@ class App:
         self.rec_start = time.time()
         self.rec_ready = False
         self.cpu_samples = []
+        self.rec_buf = {}            # entrada -> maior % do buffer de tempo real
+        self.rec_buf_order = []      # ordem em que as entradas começaram a encher
+        self.rec_last_t = -1.0
+        self.rec_progress_at = time.time()
+        self.rec_abort_reason = ""
+        self.rec_killed = False
+        self.rec_qsv_bad = set()
+        self._buf_warned = set()
+        self.disk_snap = {"sizes": {}, "at": time.time()}
+        threading.Thread(target=self._disk_watch, args=(self.rec_proc, self.rec_session, list(self.rec_cams)),
+                         daemon=True).start()
         self.v_recstate.set("PREPARANDO…")
         self.l_recstate.configure(foreground="#d07000")
         self.v_timer.set("--:--:--")
@@ -1676,6 +1756,80 @@ class App:
             else:
                 buf += ch
 
+    def _disk_watch(self, proc, session, cams):
+        """Mede os arquivos da sessão em segundo plano. Se o HD externo travar, só esta thread fica
+        presa; a janela continua respondendo e o vigia percebe que as medições pararam de chegar."""
+        while True:
+            sizes = {}
+            for c in cams:
+                total, parts = 0, 0
+                for f in session.glob(f"{glob.escape(c['label'])}*.mkv"):
+                    try:
+                        total += f.stat().st_size
+                        parts += 1
+                    except OSError:
+                        pass
+                sizes[c["label"]] = (total, parts)
+            if self.rec_proc is not proc and proc.poll() is not None:
+                break
+            self.disk_snap = {"sizes": sizes, "at": time.time()}
+            if proc.poll() is not None:
+                break
+            time.sleep(1.0)
+
+    def _auto_stop(self, reason):
+        if self.stopping or not self.rec_proc:
+            return
+        self.rec_abort_reason = reason
+        file_log("parada automatica: " + reason)
+        self.log("⚠ " + reason)
+        self.stop_record()
+        self.stop_deadline = time.time() + 10
+
+    def _watchdog(self, now):
+        if not self.rec_ready or self.stopping:
+            return
+        el = now - self.rec_start
+        cams = self.rec_cams
+
+        def who(idx):
+            if idx < len(cams):
+                c = cams[idx]
+                return f"{c['label']} ({c['name']}, {c['md']['w']}x{c['md']['h']} {c['fps']}fps)"
+            return "o microfone"
+        if now - self.disk_snap.get("at", now) > 10:
+            self._auto_stop("O disco de destino parou de responder há mais de 10 segundos. A gravação foi "
+                            "interrompida para não travar o computador. Verifique o cabo/porta USB do HD externo "
+                            "e a economia de energia do Windows.")
+            return
+        full = [i for i, pc in self.rec_buf.items() if pc >= 85]
+        if full:
+            first = self.rec_buf_order[0] if self.rec_buf_order else full[0]
+            self._auto_stop(f"A gravação travou: a fila de quadros encheu (primeiro em {who(first)}). "
+                            "Ela foi interrompida antes de esgotar a memória.")
+            self._blame(first)
+            return
+        if el > 15 and now - self.rec_progress_at > 12:
+            first = self.rec_buf_order[0] if self.rec_buf_order else None
+            self._auto_stop("A gravação parou de avançar há 12 segundos"
+                            + (f" (a primeira entrada a encher foi {who(first)})" if first is not None else "")
+                            + ". Ela foi interrompida para não travar o computador.")
+            if first is not None:
+                self._blame(first)
+
+    def _blame(self, idx):
+        """Se a câmera que travou estava sendo decodificada pela placa, nas próximas a decodificação dela
+        passa para o processador (o resto continua na placa)."""
+        if idx >= len(self.rec_cams) or self.rec_enc != "qsv_gpu":
+            return
+        c = self.rec_cams[idx]
+        if c.get("cpu_decode") or c["md"]["codec"] != "mjpeg":
+            return
+        self.cfg.setdefault("cpu_decode", {})[c["alt"]] = True
+        self.save()
+        self.log(f"{c['label']}: nas próximas gravações a imagem dela será decodificada pelo processador "
+                 "(a placa de vídeo não está dando conta do MJPEG desta câmera).")
+
     def stop_record(self):
         if not self.rec_proc or self.stopping:
             return
@@ -1688,13 +1842,25 @@ class App:
             pass
         self.stop_deadline = time.time() + 25
 
+    def _session_sizes(self):
+        """Tamanho final de cada câmera. Lê o disco com prazo; se o disco não responder, usa a última medição."""
+        def _m():
+            out = {}
+            for c in self.rec_cams:
+                out[c["label"]] = sum(f.stat().st_size
+                                      for f in self.rec_session.glob(f"{glob.escape(c['label'])}*.mkv"))
+            return out
+        try:
+            done, res = run_with_timeout(_m, 4)
+        except Exception:
+            done, res = False, None
+        if done:
+            return res
+        return {k: v[0] for k, v in self.disk_snap.get("sizes", {}).items()}
+
     def _record_finished(self, code):
-        written = 0
-        for f in self.rec_session.glob("*.mkv"):
-            try:
-                written += f.stat().st_size
-            except OSError:
-                pass
+        sizes = self._session_sizes()
+        written = sum(sizes.values())
         early_fail = (not self.stopping and code not in (0, None) and written < 1_000_000
                       and time.time() - self.rec_start < 60)
         if early_fail and getattr(self, "rec_fallbacks", None):
@@ -1705,11 +1871,13 @@ class App:
             self.rec_enc = enc
             self.rec_ready = False
             self.rec_proc = None
-            for f in self.rec_session.glob("*.mkv"):
-                try:
-                    f.unlink()
-                except OSError:
-                    pass
+            def _clean(folder=self.rec_session):
+                for f in folder.glob("*.mkv"):
+                    try:
+                        f.unlink()
+                    except OSError:
+                        pass
+            run_with_timeout(_clean, 4)
             self.root.after(800, lambda: self._launch_record(cmd))
             return
         elapsed = time.time() - self.rec_start
@@ -1727,7 +1895,7 @@ class App:
         # aprende a taxa real de cada camera (para dividir por MB)
         total = 0
         for c in self.rec_cams:
-            size = sum(f.stat().st_size for f in self.rec_session.glob(f"{glob.escape(c['label'])}*.mkv"))
+            size = sizes.get(c["label"], 0)
             total += size
             if elapsed > 20 and size > 0:
                 mbps = size * 8 / elapsed / 1e6
@@ -1744,7 +1912,13 @@ class App:
         if self.rec_drops:
             self.log(f"Atenção: {self.rec_drops} aviso(s) de quadros perdidos durante a gravação.")
         self.v_status.set(f"Salvo: {self.rec_session.name}")
-        if not was_stopping or (code not in (0, None) and elapsed < 10):
+        reason = getattr(self, "rec_abort_reason", "")
+        if reason:
+            self.rec_abort_reason = ""
+            messagebox.showwarning(APP_NAME, reason + "\n\nO que foi gravado até aqui está salvo em:\n"
+                                   f"{self.rec_session}\n\nDica: se aconteceu com uma câmera em 1080p, teste-a em "
+                                   "720p ou ligue-a em outra porta USB (de preferência longe das outras câmeras).")
+        elif not was_stopping or (code not in (0, None) and elapsed < 10):
             hint = ""
             low = proc_err.lower()
             if "could not run graph" in low or "i/o error" in low or "device already in use" in low:
@@ -1758,7 +1932,10 @@ class App:
         for s in self.slots:
             self.update_slot_status(s)
         if self.v_autocomp.get() and total > 0 and not self.compacting and self.rec_enc == "original":
-            files = sorted(self.rec_session.glob("*.mkv"))
+            try:
+                files = run_with_timeout(lambda: sorted(self.rec_session.glob("*.mkv")), 4)[1] or []
+            except Exception:
+                files = []
             if files:
                 self.log("Compactação automática iniciada (pode levar um tempo; a gravação já está salva).")
                 self.compacting = True
@@ -1896,11 +2073,28 @@ class App:
             print("Falha ao salvar configuração:", e)
 
     def update_disk(self):
+        if getattr(self, "_disk_busy", False):
+            return  # a medição anterior ainda não voltou (disco lento/travado): não empilha outra
+        self._disk_busy = True
+        out = self.v_outdir.get()
+
+        def _w():
+            try:
+                p = Path(out)
+                while not p.exists() and p != p.parent:
+                    p = p.parent
+                free = shutil.disk_usage(str(p)).free
+                self.q.put(("disk_free", free))
+            except Exception:
+                self.q.put(("disk_free", None))
+        threading.Thread(target=_w, daemon=True).start()
+
+    def _show_disk(self, free):
+        self._disk_busy = False
         try:
-            p = Path(self.v_outdir.get())
-            while not p.exists() and p != p.parent:
-                p = p.parent
-            free = shutil.disk_usage(str(p)).free
+            if free is None:
+                self.v_disk.set("")
+                return
             txt = f"Livre no disco: {human_size(free)}"
             rate = 0.0
             for s in self.slots:
@@ -1920,12 +2114,9 @@ class App:
             try:
                 self.rec_proc.stdin.write(b"q")
                 self.rec_proc.stdin.flush()
-                self.rec_proc.wait(timeout=20)
+                self.rec_proc.wait(timeout=15)
             except Exception:
-                try:
-                    self.rec_proc.kill()
-                except Exception:
-                    pass
+                force_kill(self.rec_proc)
         for s in self.slots:
             s.stop_preview()
         self.save()
@@ -1941,6 +2132,8 @@ class App:
                 elif kind == "fatal":
                     self._append_log(data)
                     messagebox.showerror(APP_NAME, data)
+                elif kind == "disk_free":
+                    self._show_disk(data)
                 elif kind == "devices":
                     self.on_devices(*data)
                 elif kind == "preview_err":
@@ -1958,6 +2151,12 @@ class App:
                                     if ("could not run graph" in low or "in use" in low) else "")
                             self._append_log(f"{s.label.get()}: não abriu. FFmpeg disse: {msg[-220:]}.{dica}")
                 elif kind == "rec_stats":
+                    mt0 = re.search(r"time=\s*(\d+):(\d+):([\d.]+)", data)
+                    if mt0 and self.rec_proc:
+                        tv = int(mt0.group(1)) * 3600 + int(mt0.group(2)) * 60 + float(mt0.group(3))
+                        if tv > self.rec_last_t + 0.05:
+                            self.rec_last_t = tv
+                            self.rec_progress_at = time.time()
                     if self.rec_proc and not self.rec_ready:
                         mt = re.search(r"time=\s*(\d+):(\d+):([\d.]+)", data)
                         if mt and (int(mt.group(1)) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))) >= 1.0 \
@@ -1985,7 +2184,23 @@ class App:
                     file_log("ffmpeg: " + data)
                     self.rec_err.append(data)
                     self.rec_err = self.rec_err[-40:]
-                    if "real-time buffer" in data and "dropped" in data:
+                    mb = re.search(r"\[in#(\d+)/dshow.*?\((\d+)% of size", data)
+                    if mb and self.rec_proc:
+                        idx, pc = int(mb.group(1)), int(mb.group(2))
+                        if idx not in self.rec_buf_order:
+                            self.rec_buf_order.append(idx)
+                        self.rec_buf[idx] = max(pc, self.rec_buf.get(idx, 0))
+                    mq = re.search(r"\[vist#(\d+):\d+/mjpeg .*dec:mjpeg_qsv", data)
+                    if mq and self.rec_proc and int(mq.group(1)) not in self.rec_qsv_bad:
+                        self.rec_qsv_bad.add(int(mq.group(1)))
+                        self._blame(int(mq.group(1)))
+                    if mb and "too full" in data and "dropped" not in data:
+                        key = (int(mb.group(1)), int(mb.group(2)) // 25)
+                        if int(mb.group(2)) >= 50 and key not in getattr(self, "_buf_warned", set()):
+                            self._buf_warned = getattr(self, "_buf_warned", set()) | {key}
+                            self._append_log(f"Aviso: fila de quadros enchendo ({mb.group(2)}%) na entrada "
+                                             f"{mb.group(1)} — o computador/disco não está acompanhando.")
+                    elif "real-time buffer" in data and "dropped" in data:
                         self.rec_drops += 1
                         if self.rec_drops in (1, 10, 100) or self.rec_drops % 500 == 0:
                             self._append_log(f"Aviso: buffer cheio, quadros perdidos ({self.rec_drops}). {data[-120:]}")
@@ -2029,9 +2244,20 @@ class App:
             if code is not None:
                 self._record_finished(code)
             else:
-                if self.stopping and now > getattr(self, "stop_deadline", now + 1):
+                if self.stopping and not self.rec_killed and now > getattr(self, "stop_deadline", now + 1):
                     self.log("FFmpeg não respondeu; encerrando à força.")
-                    self.rec_proc.kill()
+                    self.rec_killed = True
+                    self.kill_deadline = now + 10
+                    force_kill(self.rec_proc)
+                elif self.rec_killed and now > getattr(self, "kill_deadline", now + 1):
+                    # processo preso no sistema (normalmente esperando o disco): solta a janela mesmo assim
+                    self.log("O FFmpeg ficou preso no Windows (geralmente esperando o disco). A janela foi liberada; "
+                             "se o HD externo não voltar, desconecte-o com segurança ou reinicie depois.")
+                    self._record_finished(-9)
+                    self.root.after(100, self.tick)
+                    return
+                else:
+                    self._watchdog(now)
                 self._update_rec_status(el)
         else:
             if int(now) % 5 == 0 and int(now) != getattr(self, "_last_disk", -1):
@@ -2044,22 +2270,16 @@ class App:
         if time.time() - last_check < 1.0:
             return
         self._last_size_check = time.time()
+        snap = self.disk_snap.get("sizes", {})
         for c in self.rec_cams:
             s = c["slot"]
-            files = list(self.rec_session.glob(f"{glob.escape(c['label'])}*.mkv"))
-            size = 0
-            for f in files:
-                try:
-                    size += f.stat().st_size
-                except OSError:
-                    pass
+            size, parts = snap.get(c["label"], (0, 0))
             prev = self.rec_sizes.get(c["label"], (0, time.time()))
             if size != prev[0]:
                 self.rec_sizes[c["label"]] = (size, time.time())
                 stalled = False
             else:
                 stalled = el > 12 and time.time() - prev[1] > 10
-            parts = len(files)
             s.status.set(f"{'⚠ SEM DADOS! ' if stalled else '● '}{human_size(size)}"
                          + (f" · {parts} parte(s)" if parts > 1 else ""))
             s.l_status.configure(foreground="#c00000" if stalled else "#0a7a0a")
