@@ -45,7 +45,7 @@ except Exception:  # pragma: no cover
     HAVE_PIL = False
 
 APP_NAME = "Gravador Multicâmera"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 MAX_CAMS = 4
 IS_WIN = os.name == "nt"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WIN else 0
@@ -491,10 +491,10 @@ def build_record_cmd(ffmpeg, cams, audio_alt, session_dir, caps, preview_dir=Non
         for i, c in enumerate(cams):
             md = c["md"]
             if enc == "qsv_gpu" and md["codec"] == "mjpeg" and not FAKE:
-                # quadros estao na memoria da placa: reduz e baixa so 2 por segundo
-                ph = int(round(PREVIEW_W * md["h"] / md["w"] / 2)) * 2
-                vf = (f"vpp_qsv=w={PREVIEW_W}:h={ph}:format=nv12:framerate=2,hwdownload,format=nv12,"
-                      "scale=out_range=full,format=yuvj420p")
+                # quadros estao na memoria da placa: pega so 2 por segundo e baixa para a memoria
+                # principal (sem criar superficies novas na GPU, que alguns drivers recusam)
+                vf = (f"fps=2,hwdownload,format=pix_fmts=nv12|yuyv422|p010le,"
+                      f"scale={PREVIEW_W}:-2,format=yuvj420p")
             else:
                 vf = f"fps=2,scale={PREVIEW_W}:-2"
             cmd += ["-map", f"{i}:v:0", "-vf", vf, "-q:v", "7"] + sync_out
@@ -1594,11 +1594,22 @@ class App:
         self.rec_enc = self.enc_mode()
         cmd = build_record_cmd(self.ffmpeg, cams, audio_alt, session, self.caps, self.rec_preview_dir,
                                audio_mode=self.v_audio_mode.get(), enc=self.rec_enc)
-        # se a previa durante a gravacao falhar, tenta de novo sem ela (a gravacao e o que importa)
-        self.rec_fallback = None
+        # Planos B, tentados em ordem se o FFmpeg falhar logo no inicio (a gravacao e o que importa):
+        # 1) mesmo modo sem a imagem durante a gravacao; 2) se era "tudo na placa", o modo QSV comum.
+        am = self.v_audio_mode.get()
+        self.rec_fallbacks = []
         if self.rec_preview_dir:
-            self.rec_fallback = build_record_cmd(self.ffmpeg, cams, audio_alt, session, self.caps, None,
-                                                 audio_mode=self.v_audio_mode.get(), enc=self.rec_enc)
+            self.rec_fallbacks.append((build_record_cmd(self.ffmpeg, cams, audio_alt, session, self.caps, None,
+                                                        audio_mode=am, enc=self.rec_enc),
+                                       None, self.rec_enc, "sem a imagem durante a gravação"))
+        if self.rec_enc == "qsv_gpu":
+            if self.rec_preview_dir:
+                self.rec_fallbacks.append((build_record_cmd(self.ffmpeg, cams, audio_alt, session, self.caps,
+                                                            self.rec_preview_dir, audio_mode=am, enc="qsv"),
+                                           self.rec_preview_dir, "qsv", "no modo QSV (processador decodifica)"))
+            self.rec_fallbacks.append((build_record_cmd(self.ffmpeg, cams, audio_alt, session, self.caps, None,
+                                                        audio_mode=am, enc="qsv"),
+                                       None, "qsv", "no modo QSV, sem a imagem durante a gravação"))
         self.rec_cams = cams
         self.rec_session = session
         self.set_busy(True)
@@ -1678,11 +1689,21 @@ class App:
         self.stop_deadline = time.time() + 25
 
     def _record_finished(self, code):
-        if (not self.stopping and not getattr(self, "rec_ready", False) and getattr(self, "rec_fallback", None)):
-            cmd, self.rec_fallback = self.rec_fallback, None
-            self.log("A imagem durante a gravação não funcionou neste modo; reiniciando a gravação sem ela. "
-                     "Detalhe: " + " | ".join(self.rec_err[-3:])[-300:])
-            self.rec_preview_dir = None
+        written = 0
+        for f in self.rec_session.glob("*.mkv"):
+            try:
+                written += f.stat().st_size
+            except OSError:
+                pass
+        early_fail = (not self.stopping and code not in (0, None) and written < 1_000_000
+                      and time.time() - self.rec_start < 60)
+        if early_fail and getattr(self, "rec_fallbacks", None):
+            cmd, pdir, enc, desc = self.rec_fallbacks.pop(0)
+            file_log("falha no inicio; detalhes: " + " | ".join(self.rec_err[-6:]))
+            self.log(f"A gravação não conseguiu iniciar desse jeito; tentando de novo {desc}.")
+            self.rec_preview_dir = pdir
+            self.rec_enc = enc
+            self.rec_ready = False
             self.rec_proc = None
             for f in self.rec_session.glob("*.mkv"):
                 try:
@@ -1939,7 +1960,8 @@ class App:
                 elif kind == "rec_stats":
                     if self.rec_proc and not self.rec_ready:
                         mt = re.search(r"time=\s*(\d+):(\d+):([\d.]+)", data)
-                        if mt and (int(mt.group(1)) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))) > 0:
+                        if mt and (int(mt.group(1)) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))) >= 1.0 \
+                                and self.rec_proc.poll() is None:
                             self.rec_ready = True
                             self.rec_start = time.time() - (int(mt.group(1)) * 3600 + int(mt.group(2)) * 60
                                                             + float(mt.group(3)))
